@@ -83,7 +83,7 @@ pub const AT_MOST_ONCE: &str = "a WebSocket frame is answered with nothing: the 
                                 it and goes on";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct WebSocketTransport {
     bind: String,
     accept_timeout: Option<Duration>,
@@ -254,7 +254,7 @@ impl Configured for WebSocketTransport {
         self
     }
 
-    /// Each callers turn on a Receive Location counted on clock.
+    /// Each caller's turn on a Receive Location counted on `clock`.
     fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
         self.receiving = self.receiving.timed_by(clock);
         self

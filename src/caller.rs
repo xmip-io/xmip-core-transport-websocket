@@ -31,6 +31,17 @@ pub struct Caller {
     upgrade: Option<Request>,
 }
 
+/// Who calls, and the upgrade it was answered: the connection's halves
+/// have nothing to show.
+impl std::fmt::Debug for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Caller")
+            .field("peer", &self.peer)
+            .field("upgrade", &self.upgrade)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Caller {
     /// A caller's new connection, from `peer`, not yet upgraded.
     ///

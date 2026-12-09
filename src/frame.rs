@@ -13,7 +13,7 @@ use std::io::{self, BufWriter, Read, Write};
 use net::MAX_BODY;
 use net::ceiling;
 use transport::Outgoing;
-use transport::error::{Result, classify};
+use transport::error::{Result, classify, protocol_error};
 
 /// FIN set, opcode 2 (binary).
 const FIN_BINARY: u8 = 0x82;
@@ -126,7 +126,7 @@ pub fn control(stream: &mut impl Write, opcode: u8, payload: &[u8]) -> Result<()
     let length = u8::try_from(payload.len())
         .ok()
         .filter(|&length| usize::from(length) <= MAX_CONTROL)
-        .ok_or_else(|| transport::error::protocol_error("a control frame over 125 bytes"))?;
+        .ok_or_else(|| protocol_error("a control frame over 125 bytes"))?;
     let mut frame = vec![FIN | opcode, length];
     frame.extend_from_slice(payload);
     stream
@@ -183,7 +183,12 @@ fn payload_length(reader: &mut impl Read, seven: u8) -> Result<usize> {
         LEN_64 => {
             let mut ext = [0u8; 8];
             read_exact(reader, &mut ext, "reading the extended length")?;
-            usize::try_from(u64::from_be_bytes(ext)).unwrap_or(usize::MAX)
+            let declared = u64::from_be_bytes(ext);
+            usize::try_from(declared).map_err(|_| {
+                protocol_error(format!(
+                    "a frame of {declared} bytes, past what this machine holds"
+                ))
+            })?
         }
         other => usize::from(other),
     };
