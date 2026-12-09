@@ -226,7 +226,8 @@ impl Transport for WebSocketTransport {
     /// path, or on a new one upgraded for it.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let endpoint = Endpoint::parse_under(target, &SCHEMES)?.plain()?;
-        let key = format!("{}{}", endpoint.address(), endpoint.path());
+        let mut key = endpoint.address();
+        key.push_str(endpoint.path());
         self.sending.exchange(
             key.as_str(),
             || Upgraded::open(&endpoint, self.accept_timeout),
