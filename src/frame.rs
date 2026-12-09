@@ -102,11 +102,15 @@ impl<W: Write> Write for Masked<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut piece = [0u8; 1024];
         let taken = bytes.len().min(piece.len());
-        for (place, (out, byte)) in piece.iter_mut().zip(&bytes[..taken]).enumerate() {
-            *out = byte ^ self.key[(self.at + place) % 4];
+        let (masked, _) = piece.split_at_mut(taken);
+        let key = self.key.iter().cycle().skip(self.at % 4);
+        for ((out, byte), key) in masked.iter_mut().zip(bytes).zip(key) {
+            *out = byte ^ key;
         }
-        self.inner.write_all(&piece[..taken])?;
-        self.at += taken;
+        self.inner.write_all(masked)?;
+        // Only its place in the key is read, which wrapping keeps: a
+        // usize's range is a multiple of 4.
+        self.at = self.at.wrapping_add(taken);
         Ok(taken)
     }
 
@@ -158,8 +162,8 @@ pub fn read(reader: &mut impl Read) -> Result<Received> {
     read_exact(reader, &mut payload, "reading the frame payload")?;
 
     if masked {
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= key[i % 4];
+        for (byte, key) in payload.iter_mut().zip(key.iter().cycle()) {
+            *byte ^= key;
         }
     }
 
@@ -173,6 +177,10 @@ pub fn read(reader: &mut impl Read) -> Result<Received> {
 
 /// The declared payload length, reading the 16- or 64-bit extension where the
 /// 7-bit field says to.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a conversion that does not fit says only that, which this refusal says"
+)]
 fn payload_length(reader: &mut impl Read, seven: u8) -> Result<usize> {
     let length = match seven {
         LEN_16 => {
@@ -220,7 +228,7 @@ mod tests {
         control(&mut wire, PING, b"are you there").expect("ping");
         control(&mut wire, PONG, b"").expect("pong");
         control(&mut wire, CLOSE, b"").expect("close");
-        let mut cursor = std::io::Cursor::new(wire);
+        let mut cursor = io::Cursor::new(wire);
         assert_eq!(
             read(&mut cursor).expect("ping"),
             Received::Ping(b"are you there".to_vec())
@@ -235,7 +243,7 @@ mod tests {
         let mut wire = Vec::new();
         write(&mut wire, &Outgoing::held(b"ping over ws"), true).expect("writing");
 
-        let mut cursor = std::io::Cursor::new(wire);
+        let mut cursor = io::Cursor::new(wire);
         assert_eq!(data(&mut cursor), b"ping over ws");
     }
 
@@ -244,7 +252,7 @@ mod tests {
         let mut wire = Vec::new();
         write(&mut wire, &Outgoing::held(&[0x00, 0x01, 0xfe, 0xff]), false).expect("writing");
 
-        let mut cursor = std::io::Cursor::new(wire);
+        let mut cursor = io::Cursor::new(wire);
         assert_eq!(data(&mut cursor), [0x00, 0x01, 0xfe, 0xff]);
     }
 
@@ -255,7 +263,7 @@ mod tests {
         let mut wire = Vec::new();
         write(&mut wire, &Outgoing::held(&payload), true).expect("writing");
 
-        let mut cursor = std::io::Cursor::new(wire);
+        let mut cursor = io::Cursor::new(wire);
         assert_eq!(data(&mut cursor), payload);
     }
 
@@ -269,7 +277,7 @@ mod tests {
         let mut wire = Vec::new();
         write(&mut wire, &outgoing, true).expect("writing");
 
-        let mut cursor = std::io::Cursor::new(wire);
+        let mut cursor = io::Cursor::new(wire);
         assert_eq!(data(&mut cursor), payload);
     }
 }

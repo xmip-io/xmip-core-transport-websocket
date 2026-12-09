@@ -99,7 +99,7 @@ impl Caller {
             Acknowledgement::at_most_once(AT_MOST_ONCE),
         )
         .with_headers(Headers::of("http").text(upgrade.headers.iter().cloned()))
-        .from_peer(self.peer);
+        .observing_peer(self.peer);
         Ok(Turn::Taken(arrived))
     }
 }

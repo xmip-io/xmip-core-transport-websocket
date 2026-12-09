@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// A Party's bytes are read with checked arithmetic and checked indexing.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive over a WebSocket. One frame is one Stream.
 //!
@@ -21,8 +23,9 @@
 //! caller.rs     a caller's upgraded connection kept at a Receive Location
 //! ```
 //!
-//! Standard library only, hand-rolled crypto and framing included, so this
-//! transport cross-compiles with every other one — see `handshake.rs`.
+//! Standard library and the estate's own crates only — the framing written
+//! here, the handshake's SHA-1 and base 64 codec's — so this transport
+//! cross-compiles with every other one (`handshake.rs`).
 //!
 //! **Acceptance is at-most-once here** ([`AT_MOST_ONCE`]): the sender writes
 //! its frame and goes on, and nothing is said back on the connection, so it
