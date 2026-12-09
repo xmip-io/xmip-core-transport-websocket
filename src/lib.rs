@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 // A Party's bytes are read with checked arithmetic and checked indexing.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive over a WebSocket. One frame is one Stream.
 //!
