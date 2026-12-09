@@ -303,7 +303,7 @@ impl Loopback for WebSocketTransport {
 mod tests {
     use super::*;
     use transport::payload::edge_payloads;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
     #[test]
     fn every_receive_takes_from_the_listener_the_first_bound() {
@@ -338,11 +338,8 @@ mod tests {
 
     #[test]
     fn websocket_declares_its_settings_and_reads_through_them() {
-        assert_eq!(
-            WebSocketTransport::SETTINGS.problems(),
-            Vec::<String>::new()
-        );
-        let given = [("timeout".to_string(), Given::Text("250ms".to_string()))];
+        WebSocketTransport::SETTINGS.assert_sound();
+        let given = [given("timeout", "250ms")];
         let built =
             WebSocketTransport::open("0.0.0.0:8080", Applies::Receive, &given).expect("built");
         assert_eq!(built.bind, "0.0.0.0:8080");
