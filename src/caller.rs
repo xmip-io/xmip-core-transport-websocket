@@ -31,6 +31,17 @@ pub struct Caller {
     upgrade: Option<Request>,
 }
 
+/// Who calls, and the upgrade it was answered: the connection's halves
+/// have nothing to show.
+impl std::fmt::Debug for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Caller")
+            .field("peer", &self.peer)
+            .field("upgrade", &self.upgrade)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Caller {
     /// A caller's new connection, from `peer`, not yet upgraded.
     ///
@@ -88,7 +99,7 @@ impl Caller {
             Acknowledgement::at_most_once(AT_MOST_ONCE),
         )
         .with_headers(Headers::of("http").text(upgrade.headers.iter().cloned()))
-        .from_peer(self.peer);
+        .observing_peer(self.peer);
         Ok(Turn::Taken(arrived))
     }
 }

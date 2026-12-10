@@ -30,9 +30,7 @@ const SWITCHING: u16 = 101;
 /// the key concatenated with the fixed GUID.
 #[must_use]
 fn accept_key(client_key: &str) -> String {
-    let mut input = client_key.as_bytes().to_vec();
-    input.extend_from_slice(WS_GUID.as_bytes());
-
+    let input = [client_key.as_bytes(), WS_GUID.as_bytes()].concat();
     base64::encode(&sha1::digest(&input))
 }
 

@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+// A Party's bytes are read with checked arithmetic and checked indexing.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive over a WebSocket. One frame is one Stream.
 //!
@@ -21,8 +26,9 @@
 //! caller.rs     a caller's upgraded connection kept at a Receive Location
 //! ```
 //!
-//! Standard library only, hand-rolled crypto and framing included, so this
-//! transport cross-compiles with every other one — see `handshake.rs`.
+//! Standard library and the estate's own crates only — the framing written
+//! here, the handshake's SHA-1 and base 64 codec's — so this transport
+//! cross-compiles with every other one (`handshake.rs`).
 //!
 //! **Acceptance is at-most-once here** ([`AT_MOST_ONCE`]): the sender writes
 //! its frame and goes on, and nothing is said back on the connection, so it
@@ -62,7 +68,9 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
 use transport::serving::{Serving, Turn};
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, Configured, Directions, Transport, pool::quiet, socket};
+use transport::{
+    ArrivalIdentity, Configured, Directions, Transport, configured::Keeping, pool::quiet, socket,
+};
 #[cfg(feature = "default")]
 use transport::{Arrived, Pool, Pooled, Taken};
 #[cfg(feature = "default")]
@@ -83,7 +91,7 @@ pub const AT_MOST_ONCE: &str = "a WebSocket frame is answered with nothing: the 
                                 it and goes on";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct WebSocketTransport {
     bind: String,
     accept_timeout: Option<Duration>,
@@ -218,7 +226,8 @@ impl Transport for WebSocketTransport {
     /// path, or on a new one upgraded for it.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let endpoint = Endpoint::parse_under(target, &SCHEMES)?.plain()?;
-        let key = format!("{}{}", endpoint.address(), endpoint.path());
+        let mut key = endpoint.address();
+        key.push_str(endpoint.path());
         self.sending.exchange(
             key.as_str(),
             || Upgraded::open(&endpoint, self.accept_timeout),
@@ -247,24 +256,14 @@ impl Configured for WebSocketTransport {
         Ok(Self::new(address))
     }
 
-    /// Each caller's turn on a Receive Location taking at most `turn`: its
-    /// upgrade, or one frame.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.receiving = self.receiving.turning_within(turn);
-        self
-    }
-
-    /// Each callers turn on a Receive Location counted on clock.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
-        self.receiving = self.receiving.timed_by(clock);
-        self
-    }
-
     /// The listener every receive takes from, bound where a Receive
-    /// Location listens for peers.
-    fn listening(&self) -> Result<Option<&str>> {
-        self.receiving.bound(|| self.bind()).map(Some)
-    }
+    /// Location listens for peers, and each caller's turn on it: its
+    /// upgrade, or one frame.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.receiving,
+        kept_mut: |me| &mut me.receiving,
+        bind: Self::bind,
+    });
 }
 
 #[cfg(feature = "default")]
