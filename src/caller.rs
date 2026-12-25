@@ -99,6 +99,8 @@ impl Caller {
             Acknowledgement::at_most_once(AT_MOST_ONCE),
         )
         .with_headers(Headers::of("http").text(upgrade.headers.iter().cloned()))
+        // The upgrade headers describe the handshake, never a later frame.
+        .observing(transport::headers::PAYLOAD_TYPE, "application/octet-stream")
         .observing_peer(self.peer);
         Ok(Turn::Taken(arrived))
     }
