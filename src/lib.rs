@@ -5,7 +5,8 @@
     warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
 )]
 
-//! Streams that arrive over a WebSocket. One frame is one Stream.
+//! Streams that arrive over a WebSocket. One message is one
+//! Stream, however its sender framed it.
 //!
 //! The upgraded case of HTTP: the caller opens with an HTTP request, both sides
 //! switch protocols, and from then on it is framed messages over the same TCP
@@ -16,13 +17,11 @@
 //! (`transport::Pool`), one data frame a Message; a Receive Location keeps
 //! its callers' connections beside its listener
 //! (`transport::serving::Serving`), the upgrade the first turn on each and
-//! every frame after it one of its own ([`caller`]). Until 2026-10-21
-//! every send opened a connection and upgraded it for its one frame, and
-//! every receive accepted one.
+//! every frame after it one of its own ([`caller`]).
 //!
 //! ```text
 //! handshake.rs  the opening upgrade, its accept key SHA-1 and base64 by codec
-//! frame.rs      one data frame, masked or not, and the control frames
+//! frame.rs      the frames, masked or not, and the messages they make
 //! caller.rs     a caller's upgraded connection kept at a Receive Location
 //! ```
 //!
@@ -159,7 +158,7 @@ impl WebSocketTransport {
         socket::bind_tcp(&self.bind)
     }
 
-    /// Take one connection, complete the upgrade, and read one frame, whole.
+    /// Take one connection, complete the upgrade, and read one message, whole.
     /// Acceptance is at-most-once ([`AT_MOST_ONCE`]).
     ///
     /// # Errors
@@ -177,7 +176,7 @@ impl WebSocketTransport {
                 Turn::Taken(arrived) | Turn::Last(arrived) => return Ok(arrived),
                 Turn::Nothing => {}
                 Turn::Closed => {
-                    return Err(protocol_error("the caller closed before its frame"));
+                    return Err(protocol_error("the caller closed before its message"));
                 }
             }
         }
@@ -222,6 +221,12 @@ impl Transport for WebSocketTransport {
         transport::Sending::Streamed("one frame carries the body, its length first, as it is read")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole(
+            "a message is put together from its frames before it is handed over",
+        )
+    }
+
     /// One data frame on the connection kept to the target's address and
     /// path, or on a new one upgraded for it.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
@@ -258,7 +263,7 @@ impl Configured for WebSocketTransport {
 
     /// The listener every receive takes from, bound where a Receive
     /// Location listens for peers, and each caller's turn on it: its
-    /// upgrade, or one frame.
+    /// upgrade, or one frame of a message.
     const KEPT: Option<Keeping<Self>> = Some(Keeping {
         kept: |me| &me.receiving,
         kept_mut: |me| &mut me.receiving,
@@ -462,7 +467,8 @@ mod tests {
         caller.writer.write_all(&ping).expect("ping");
         frame::write(&mut caller.writer, &transport::Outgoing::held(b"two"), true).expect("two");
         assert_eq!(taken(&receiver), b"two");
-        let answered = frame::read(&mut caller.reader).expect("pong");
+        let mut reading = frame::Reading::of(frame::Writer::Server);
+        let answered = reading.read(&mut caller.reader).expect("pong");
         assert_eq!(answered, frame::Received::Pong);
         caller
             .writer
@@ -470,10 +476,36 @@ mod tests {
             .expect("close");
         assert!(receiver.receive().is_err(), "nothing after the close");
         assert_eq!(
-            frame::read(&mut caller.reader).expect("close"),
+            reading.read(&mut caller.reader).expect("close"),
             frame::Received::Close
         );
         assert_eq!(receiver.receiving.open(), 0);
+    }
+
+    #[test]
+    fn a_message_in_fragments_arrives_as_one_and_half_a_message_as_none() {
+        use std::io::Write;
+        let receiver = WebSocketTransport::loopback();
+        let (listener, address) = receiver.bind().expect("bound");
+        let send = |frames: &'static [u8]| {
+            let endpoint = Endpoint::parse_under(&format!("ws://{address}/feed"), &SCHEMES)
+                .and_then(Endpoint::plain)
+                .expect("endpoint");
+            std::thread::spawn(move || {
+                let mut caller =
+                    Upgraded::open(&endpoint, Some(LOOPBACK_TIMEOUT)).expect("upgraded");
+                caller.writer.write_all(frames).expect("frames");
+            })
+        };
+        // The masks are zeros: each payload reads as itself.
+        let whole = send(b"\x01\x81\0\0\0\0a\x00\x81\0\0\0\0b\x80\x81\0\0\0\0c");
+        let arrived = receiver.accept_one(&listener).expect("accepted");
+        assert_eq!(arrived.taken().expect("taken").bytes, b"abc");
+        whole.join().expect("the caller");
+        let half = send(b"\x01\x81\0\0\0\0a");
+        let refused = receiver.accept_one(&listener).expect_err("half a message");
+        assert!(refused.message.contains("last frame"), "{refused}");
+        half.join().expect("the caller");
     }
 
     #[test]

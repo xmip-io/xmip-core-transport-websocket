@@ -1,12 +1,12 @@
-//! One WebSocket data frame, written and read.
+//! WebSocket frames, written and read.
 //!
-//! RFC 6455 framing, the subset Xmip needs: a single final binary frame per
-//! Stream. A client MUST mask; a server MUST NOT. A connection is kept for
-//! frame after frame, so the control frames a peer may send on it are told
-//! apart from data ([`Received`]): a ping is answered with its pong and a
-//! close with a close ([`control`], RFC 6455 section 5.5). Until 2026-10-21
-//! every frame came on a connection of its own, dropped after it, and a
-//! control frame was read as data.
+//! RFC 6455 framing, the subset Xmip needs: a Message is written as a single
+//! final binary frame, and a message is read however its sender framed it
+//! ([`Reading`]). A client masks every frame and a server none, and a frame
+//! that breaks that is refused. The control frames a peer may send between
+//! data frames are told apart from data ([`Received`]): a ping is answered
+//! with its pong and a close with a close ([`control`], RFC 6455 section
+//! 5.5).
 
 use std::io::{self, BufWriter, Read, Write};
 
@@ -19,6 +19,12 @@ use transport::error::{Result, classify, protocol_error};
 const FIN_BINARY: u8 = 0x82;
 /// FIN set, the bit every frame written here carries.
 const FIN: u8 = 0x80;
+/// The three bits no extension Xmip agrees to gives a meaning.
+const RESERVED: u8 = 0x70;
+/// The opcodes of the data frames (RFC 6455 section 5.6).
+const CONTINUATION: u8 = 0x0;
+const TEXT: u8 = 0x1;
+const BINARY: u8 = 0x2;
 /// The opcodes of the control frames (RFC 6455 section 5.5).
 pub const CLOSE: u8 = 0x8;
 pub const PING: u8 = 0x9;
@@ -30,8 +36,10 @@ const MASK_BIT: u8 = 0x80;
 /// What one frame said.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Received {
-    /// A data frame's payload, unmasked.
+    /// A message whole, unmasked, its last frame just read.
     Data(Vec<u8>),
+    /// A frame of a message whose last has not arrived.
+    Part,
     /// A ping, and what its pong must carry back.
     Ping(Vec<u8>),
     /// A pong: nothing to do.
@@ -139,40 +147,124 @@ pub fn control(stream: &mut impl Write, opcode: u8, payload: &[u8]) -> Result<()
         .map_err(|e| classify("writing a websocket control frame", &e))
 }
 
-/// Read one frame, unmasking its payload if the sender masked it: a data
-/// frame's payload, or the control frame it is.
-///
-/// # Errors
-///
-/// Where the frame could not be read, or claimed a payload over [`MAX_BODY`].
-pub fn read(reader: &mut impl Read) -> Result<Received> {
-    let mut prefix = [0u8; 2];
-    read_exact(reader, &mut prefix, "reading a frame header")?;
+/// Who wrote the frames a reader takes, which decides whether they must be
+/// masked (RFC 6455 section 5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    /// A client, whose every frame is masked.
+    Client,
+    /// A server, whose frames never are.
+    Server,
+}
 
-    let opcode = prefix[0] & 0x0f;
-    let masked = prefix[1] & MASK_BIT != 0;
-    let length = payload_length(reader, prefix[1] & 0x7f)?;
+/// The frames of one peer's messages, put together: a message is its first
+/// frame and the continuations after it up to the one with FIN set, control
+/// frames allowed between them (RFC 6455 section 5.4).
+#[derive(Debug)]
+pub struct Reading {
+    writer: Writer,
+    /// What has arrived of the message under way.
+    begun: Option<Vec<u8>>,
+}
 
-    let mut key = [0u8; 4];
-    if masked {
-        read_exact(reader, &mut key, "reading the mask key")?;
-    }
-
-    let mut payload = vec![0u8; length];
-    read_exact(reader, &mut payload, "reading the frame payload")?;
-
-    if masked {
-        for (byte, key) in payload.iter_mut().zip(key.iter().cycle()) {
-            *byte ^= key;
+impl Reading {
+    /// Nothing read yet of what `writer` sends.
+    #[must_use]
+    pub const fn of(writer: Writer) -> Self {
+        Self {
+            writer,
+            begun: None,
         }
     }
 
-    Ok(match opcode {
-        CLOSE => Received::Close,
-        PING => Received::Ping(payload),
-        PONG => Received::Pong,
-        _ => Received::Data(payload),
-    })
+    /// Whether a message has begun and its last frame has not arrived.
+    #[must_use]
+    pub const fn unfinished(&self) -> bool {
+        self.begun.is_some()
+    }
+
+    /// Read one frame, unmasking its payload: what it completes or says.
+    ///
+    /// # Errors
+    ///
+    /// Where the frame could not be read, breaks RFC 6455's framing, or
+    /// brings its message over [`MAX_BODY`].
+    pub fn read(&mut self, reader: &mut impl Read) -> Result<Received> {
+        let mut prefix = [0u8; 2];
+        read_exact(reader, &mut prefix, "reading a frame header")?;
+        let [first, second] = prefix;
+        let last = first & FIN != 0;
+        let opcode = first & 0x0f;
+        self.lawful(first, second)?;
+
+        let length = payload_length(reader, second & 0x7f)?;
+        let held = self.begun.as_ref().map_or(0, Vec::len);
+        if opcode < CLOSE {
+            let whole = held.saturating_add(length);
+            ceiling::within(whole, MAX_BODY, "Xmip reads in one message")?;
+        }
+        let mut key = [0u8; 4];
+        if self.writer == Writer::Client {
+            read_exact(reader, &mut key, "reading the mask key")?;
+        }
+        let mut payload = vec![0u8; length];
+        read_exact(reader, &mut payload, "reading the frame payload")?;
+        if self.writer == Writer::Client {
+            for (byte, key) in payload.iter_mut().zip(key.iter().cycle()) {
+                *byte ^= key;
+            }
+        }
+
+        Ok(match opcode {
+            CLOSE => Received::Close,
+            PING => Received::Ping(payload),
+            PONG => Received::Pong,
+            _ => {
+                let message = match self.begun.take() {
+                    Some(mut begun) => {
+                        begun.append(&mut payload);
+                        begun
+                    }
+                    None => payload,
+                };
+                if last {
+                    Received::Data(message)
+                } else {
+                    self.begun = Some(message);
+                    Received::Part
+                }
+            }
+        })
+    }
+
+    /// Whether a frame that begins with these two bytes may come next.
+    ///
+    /// # Errors
+    ///
+    /// Where it may not, saying which rule of RFC 6455 it breaks.
+    fn lawful(&self, first: u8, second: u8) -> Result<()> {
+        let opcode = first & 0x0f;
+        let masked = second & MASK_BIT != 0;
+        let broken = if first & RESERVED != 0 {
+            "a frame with a reserved bit set, which no extension here agreed"
+        } else if masked && self.writer == Writer::Server {
+            "a server's frame that is masked"
+        } else if !masked && self.writer == Writer::Client {
+            "a client's frame that is not masked"
+        } else {
+            match opcode {
+                CONTINUATION if self.begun.is_none() => "a continuation with no first frame",
+                TEXT | BINARY if self.begun.is_some() => {
+                    "a new message before the last frame of the one begun"
+                }
+                CLOSE | PING | PONG if first & FIN == 0 => "a control frame in fragments",
+                CLOSE | PING | PONG if second & 0x7f >= LEN_16 => "a control frame over 125 bytes",
+                CONTINUATION | TEXT | BINARY | CLOSE | PING | PONG => return Ok(()),
+                _ => "a frame of an opcode RFC 6455 does not define",
+            }
+        };
+        Err(protocol_error(broken))
+    }
 }
 
 /// The declared payload length, reading the 16- or 64-bit extension where the
@@ -215,8 +307,8 @@ mod tests {
     use super::*;
 
     /// The data frame `reader` holds next.
-    fn data(reader: &mut impl Read) -> Vec<u8> {
-        match read(reader).expect("reading") {
+    fn data(reader: &mut impl Read, writer: Writer) -> Vec<u8> {
+        match Reading::of(writer).read(reader).expect("reading") {
             Received::Data(payload) => payload,
             other => panic!("not data: {other:?}"),
         }
@@ -229,12 +321,13 @@ mod tests {
         control(&mut wire, PONG, b"").expect("pong");
         control(&mut wire, CLOSE, b"").expect("close");
         let mut cursor = io::Cursor::new(wire);
+        let mut server = Reading::of(Writer::Server);
         assert_eq!(
-            read(&mut cursor).expect("ping"),
+            server.read(&mut cursor).expect("ping"),
             Received::Ping(b"are you there".to_vec())
         );
-        assert_eq!(read(&mut cursor).expect("pong"), Received::Pong);
-        assert_eq!(read(&mut cursor).expect("close"), Received::Close);
+        assert_eq!(server.read(&mut cursor).expect("pong"), Received::Pong);
+        assert_eq!(server.read(&mut cursor).expect("close"), Received::Close);
         assert!(control(&mut Vec::new(), PING, &[0; 126]).is_err());
     }
 
@@ -244,7 +337,7 @@ mod tests {
         write(&mut wire, &Outgoing::held(b"ping over ws"), true).expect("writing");
 
         let mut cursor = io::Cursor::new(wire);
-        assert_eq!(data(&mut cursor), b"ping over ws");
+        assert_eq!(data(&mut cursor, Writer::Client), b"ping over ws");
     }
 
     #[test]
@@ -253,7 +346,7 @@ mod tests {
         write(&mut wire, &Outgoing::held(&[0x00, 0x01, 0xfe, 0xff]), false).expect("writing");
 
         let mut cursor = io::Cursor::new(wire);
-        assert_eq!(data(&mut cursor), [0x00, 0x01, 0xfe, 0xff]);
+        assert_eq!(data(&mut cursor, Writer::Server), [0x00, 0x01, 0xfe, 0xff]);
     }
 
     #[test]
@@ -264,7 +357,7 @@ mod tests {
         write(&mut wire, &Outgoing::held(&payload), true).expect("writing");
 
         let mut cursor = io::Cursor::new(wire);
-        assert_eq!(data(&mut cursor), payload);
+        assert_eq!(data(&mut cursor, Writer::Client), payload);
     }
 
     #[test]
@@ -278,6 +371,82 @@ mod tests {
         write(&mut wire, &outgoing, true).expect("writing");
 
         let mut cursor = io::Cursor::new(wire);
-        assert_eq!(data(&mut cursor), payload);
+        assert_eq!(data(&mut cursor, Writer::Client), payload);
+    }
+
+    /// One frame as a client writes it, its mask all zeros: the payload
+    /// reads as itself.
+    fn client(first: u8, payload: &[u8]) -> Vec<u8> {
+        let length = u8::try_from(payload.len()).expect("a short payload");
+        let mut frame = vec![first, MASK_BIT | length, 0, 0, 0, 0];
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn a_message_in_three_fragments_with_a_ping_between_is_one_message() {
+        let wire = [
+            client(TEXT, b"<or"),
+            client(CONTINUATION, b"der"),
+            client(FIN | PING, b"hi"),
+            client(FIN | CONTINUATION, b"/>"),
+            client(FIN | BINARY, b"next"),
+        ]
+        .concat();
+        let mut reader = &wire[..];
+        let mut reading = Reading::of(Writer::Client);
+        let mut next = || reading.read(&mut reader).expect("reading");
+        assert_eq!(next(), Received::Part);
+        assert_eq!(next(), Received::Part);
+        assert_eq!(next(), Received::Ping(b"hi".to_vec()));
+        assert_eq!(next(), Received::Data(b"<order/>".to_vec()));
+        assert_eq!(next(), Received::Data(b"next".to_vec()));
+    }
+
+    /// What reading `wire` from `writer` is refused with.
+    fn refused(writer: Writer, wire: &[u8]) -> String {
+        let mut reading = Reading::of(writer);
+        let mut reader = wire;
+        loop {
+            match reading.read(&mut reader) {
+                Ok(Received::Part) => {}
+                Ok(other) => panic!("taken: {other:?}"),
+                Err(why) => return why.message,
+            }
+        }
+    }
+
+    #[test]
+    fn frames_out_of_their_order_are_refused() {
+        let alone = refused(Writer::Client, &client(FIN | CONTINUATION, b"tail"));
+        assert!(alone.contains("no first frame"), "{alone}");
+        let two = [client(TEXT, b"one"), client(FIN | TEXT, b"two")].concat();
+        let two = refused(Writer::Client, &two);
+        assert!(two.contains("before the last frame"), "{two}");
+        let ping = refused(Writer::Client, &client(PING, b""));
+        assert!(ping.contains("in fragments"), "{ping}");
+        let long = refused(Writer::Client, &[FIN | PING, MASK_BIT | LEN_16]);
+        assert!(long.contains("over 125"), "{long}");
+        let reserved = refused(Writer::Client, &client(FIN | 0x40 | TEXT, b""));
+        assert!(reserved.contains("reserved bit"), "{reserved}");
+        let unknown = refused(Writer::Client, &client(FIN | 0x3, b""));
+        assert!(unknown.contains("does not define"), "{unknown}");
+    }
+
+    #[test]
+    fn a_frame_masked_against_its_writers_rule_is_refused() {
+        let bare = refused(Writer::Client, &[FIN_BINARY, 1, b'x']);
+        assert!(bare.contains("not masked"), "{bare}");
+        let masked = refused(Writer::Server, &client(FIN_BINARY, b"x"));
+        assert!(masked.contains("is masked"), "{masked}");
+    }
+
+    #[test]
+    fn fragments_together_over_the_ceiling_are_refused_before_they_are_read() {
+        let mut wire = client(BINARY, b"x");
+        wire.extend_from_slice(&[FIN | CONTINUATION, MASK_BIT | LEN_64]);
+        wire.extend_from_slice(&(MAX_BODY as u64).to_be_bytes());
+        let over = refused(Writer::Client, &wire);
+        assert!(over.contains("in one message"), "{over}");
     }
 }
