@@ -48,9 +48,9 @@ pub fn client_key() -> String {
 /// Where the request could not be written.
 pub fn send_request(writer: &mut impl Write, host: &str, path: &str, key: &str) -> Result<()> {
     let request = Request::new("GET", path)
-        .header("Host", host)
+        .header(codec::header::HOST, host)
         .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
+        .header(codec::header::CONNECTION, "Upgrade")
         .header("Sec-WebSocket-Key", key)
         .header("Sec-WebSocket-Version", "13");
 
@@ -104,7 +104,7 @@ pub fn accept(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<Requ
         .ok_or_else(|| protocol_error("a websocket request with no Sec-WebSocket-Key"))?;
     let switching = Response::new(SWITCHING)
         .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
+        .header(codec::header::CONNECTION, "Upgrade")
         .header("Sec-WebSocket-Accept", &accept_key(key));
 
     write_response(writer, &switching)?;

@@ -103,7 +103,7 @@ impl Caller {
         )
         .with_headers(Headers::of("http").text(upgrade.headers.iter().cloned()))
         // The upgrade headers describe the handshake, never a later frame.
-        .payload("application/octet-stream")
+        .payload(codec::mime::OCTET_STREAM)
         .observing_peer(self.peer);
         Ok(Turn::Taken(arrived))
     }
