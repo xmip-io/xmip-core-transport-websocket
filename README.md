@@ -40,9 +40,10 @@ Ledger, a piece at a time, never whole in memory (`Sending::Streamed`).
 
 - **The wire.** In the clear both ways: `wss://` is refused on either side,
   this crate speaking no TLS (Transport Layer Security). A receive hands the
-  identity gates the caller's address and its upgrade request's headers. In
-  `xmip-service` a WebSocket Receive Location refuses every caller today, no
-  authenticator verifying an address (open problem 196).
+  identity gates the caller's address and its upgrade request's headers. A
+  WebSocket Receive Location takes its callers by their address where its
+  `accept` names the mechanism `ip` with `transport = "claimed"`: a claim,
+  never proven, which names no Party.
 - **What it presents.** Nothing; naming a `secret` refuses the Location as
   the node starts.
 - **Not spoken yet.** `wss://`, WebSocket over TLS, as a client and as a
